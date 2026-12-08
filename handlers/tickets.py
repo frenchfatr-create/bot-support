@@ -1,4 +1,3 @@
-
 from aiogram import Router, F
 from aiogram.filters import BaseFilter
 from aiogram.fsm.context import FSMContext
@@ -154,14 +153,14 @@ async def claim(call: CallbackQuery):
         )
         return
 
-    if ticket["status"] != "open":
+    if ticket["status"] == "closed":
         await call.answer(
             "Обращение уже закрыто.",
             show_alert=True,
         )
         return
 
-    if ticket["admin_id"] is not None:
+    if ticket["status"] != "new" or ticket["admin_id"] is not None:
         await call.answer(
             "Обращение уже принято.",
             show_alert=True,
