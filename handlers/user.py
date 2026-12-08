@@ -1,170 +1,149 @@
-from html import escape
-
-from aiogram import Router
+from aiogram import Router, F
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import Message, CallbackQuery
 
-from config import OWNER_IDS, ADMIN_IDS
 from database.queries import (
-    get_stats, add_admin, remove_admin, set_banned,
-    get_database_admin_ids, get_admin_queue, save_admin_card,
-    get_banned_users,
+    get_active_user_ticket,
+    get_ticket,
+    is_banned,
+    list_user_tickets,
+    save_rating,
 )
-from keyboards.admin import new_ticket_card
+from keyboards.user import main_menu
+from services.tickets import create_ticket
 
 router = Router()
 
-
-async def is_admin(user_id: int) -> bool:
-    return (
-        user_id in OWNER_IDS
-        or user_id in ADMIN_IDS
-        or user_id in await get_database_admin_ids()
-    )
-
-
-def is_owner(user_id: int) -> bool:
-    return user_id in OWNER_IDS
+FAQ_TEXT = (
+    "<b>Частые вопросы</b>\n\n"
+    "<b>Как создать обращение?</b>\n"
+    "Нажмите «Написать в поддержку» и отправьте сообщение: текст, фото или документ.\n\n"
+    "<b>Сколько ждать ответа?</b>\n"
+    "Обращение попадает к администраторам сразу. Как только его примут, вы получите уведомление.\n\n"
+    "<b>Можно ли дописать в обращение?</b>\n"
+    "Да, пока оно не закрыто, просто пишите сюда — сообщения уйдут специалисту."
+)
 
 
-@router.message(Command("adminhelp"))
-async def admin_help(message: Message):
-    if not await is_admin(message.from_user.id):
+class UserFlow(StatesGroup):
+    waiting_ticket = State()
+
+
+@router.callback_query(F.data == "new_ticket")
+async def new_ticket(call: CallbackQuery, state: FSMContext):
+    user_id = call.from_user.id
+
+    if await is_banned(user_id):
+        await call.answer("Доступ к поддержке ограничен.", show_alert=True)
         return
-    await message.answer(
-        "<b>Команды администрации</b>\n\n"
-        "<b>Для всех администраторов:</b>\n"
-        "/admin — панель поддержки\n"
-        "/queue — новые обращения\n"
-        "/stats — статистика\n"
-        "/adminhelp — список команд\n\n"
-        "<b>Только для главного администратора:</b>\n"
-        "/addadmin ID — добавить администратора\n"
-        "/deladmin ID — удалить администратора\n"
-        "/ban ID — заблокировать пользователя\n"
-        "/unban ID — снять блокировку\n"
-        "/bans — список заблокированных пользователей"
-    )
 
-
-@router.message(Command("admin"))
-async def admin_panel(message: Message):
-    if not await is_admin(message.from_user.id):
-        return
-    stats = await get_stats()
-    await message.answer(
-        "<b>Панель поддержки</b>\n"
-        f"Новые: {stats['new']}\nВ работе: {stats['open']}\nЗакрыто: {stats['closed']}\n"
-        "Команды: /adminhelp, /queue, /stats"
-    )
-
-
-@router.message(Command("queue"))
-async def queue(message: Message):
-    if not await is_admin(message.from_user.id):
-        return
-    rows = await get_admin_queue()
-    if not rows:
-        await message.answer("Новых обращений нет.")
-        return
-    for ticket in rows:
-        sent = await message.answer(
-            f"<b>Обращение №{ticket['id']}</b>\n"
-            f"Пользователь: <code>{ticket['user_id']}</code>\n"
-            f"{escape(ticket['preview'] or 'Вложение или сообщение')}",
-            reply_markup=new_ticket_card(ticket["id"]),
+    active = await get_active_user_ticket(user_id)
+    if active:
+        await call.answer(
+            f"У вас уже есть активное обращение №{active['id']}. "
+            "Просто напишите сообщение в этот чат.",
+            show_alert=True,
         )
-        await save_admin_card(
-            ticket["id"], message.from_user.id, message.chat.id, sent.message_id
+        return
+
+    await state.set_state(UserFlow.waiting_ticket)
+    await call.answer()
+    if call.message:
+        await call.message.answer(
+            "Опишите вашу проблему одним сообщением (текст, фото или документ).\n"
+            "Для отмены: /cancel"
         )
 
 
-@router.message(Command("stats"))
-async def stats(message: Message):
-    if not await is_admin(message.from_user.id):
+@router.message(Command("cancel"), UserFlow.waiting_ticket)
+async def cancel_ticket(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Отменено.", reply_markup=main_menu())
+
+
+@router.message(
+    F.chat.type == "private",
+    UserFlow.waiting_ticket,
+    ~F.text.startswith("/"),
+)
+async def receive_ticket(message: Message, state: FSMContext):
+    user_id = message.from_user.id
+
+    if await is_banned(user_id):
+        await state.clear()
+        await message.answer("Доступ к поддержке ограничен.")
         return
-    data = await get_stats()
+
+    if not (message.text or message.caption or message.photo or message.document):
+        await message.answer("Отправьте текст, фото или документ.")
+        return
+
+    # Защита от дублей: активное обращение могло появиться, пока шёл ввод.
+    if await get_active_user_ticket(user_id):
+        await state.clear()
+        await message.answer("У вас уже есть активное обращение, пишите в него.")
+        return
+
+    ticket_id = await create_ticket(message)
+    await state.clear()
     await message.answer(
-        "<b>Статистика</b>\n"
-        f"Новые: {data['new']}\n"
-        f"В работе: {data['open']}\n"
-        f"Закрыто: {data['closed']}\n"
-        f"Средняя оценка: {data['avg_rating'] or 'пока нет оценок'}"
+        f"Обращение №{ticket_id} создано. Мы уведомим вас, когда его примут.\n"
+        "Дополнительные сообщения можно писать сюда."
     )
 
 
-@router.message(Command("addadmin"))
-async def addadmin(message: Message):
-    if not is_owner(message.from_user.id):
+@router.callback_query(F.data == "my_tickets")
+async def my_tickets(call: CallbackQuery):
+    tickets = await list_user_tickets(call.from_user.id)
+    await call.answer()
+    if not call.message:
         return
-    parts = (message.text or "").split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Использование: /addadmin TELEGRAM_ID")
+    if not tickets:
+        await call.message.answer("У вас пока нет обращений.")
         return
-    user_id = int(parts[1])
-    if user_id in OWNER_IDS:
-        await message.answer("Этот пользователь уже является главным администратором.")
-        return
-    await add_admin(user_id)
-    await message.answer(f"Администратор {user_id} добавлен.")
+    lines = ["<b>Мои обращения</b>"]
+    for t in tickets:
+        lines.append(f"№{t['id']} — {t['status_label']}")
+    await call.message.answer("\n".join(lines))
 
 
-@router.message(Command("deladmin"))
-async def deladmin(message: Message):
-    if not is_owner(message.from_user.id):
-        return
-    parts = (message.text or "").split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Использование: /deladmin TELEGRAM_ID")
-        return
-    user_id = int(parts[1])
-    await remove_admin(user_id)
-    await message.answer(f"Администратор {user_id} удалён из списка.")
+@router.callback_query(F.data == "faq")
+async def faq(call: CallbackQuery):
+    await call.answer()
+    if call.message:
+        await call.message.answer(FAQ_TEXT)
 
 
-@router.message(Command("ban"))
-async def ban(message: Message):
-    if not is_owner(message.from_user.id):
+@router.callback_query(F.data.startswith("rate:"))
+async def rate(call: CallbackQuery):
+    parts = (call.data or "").split(":")
+    try:
+        if len(parts) != 3:
+            raise ValueError
+        ticket_id, score = int(parts[1]), int(parts[2])
+        if ticket_id <= 0 or not 1 <= score <= 5:
+            raise ValueError
+    except ValueError:
+        await call.answer("Некорректная оценка.", show_alert=True)
         return
-    parts = (message.text or "").split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Использование: /ban TELEGRAM_ID")
-        return
-    user_id = int(parts[1])
-    db_admins = await get_database_admin_ids()
-    if user_id in OWNER_IDS or user_id in ADMIN_IDS or user_id in db_admins:
-        await message.answer("Нельзя заблокировать администратора.")
-        return
-    await set_banned(user_id, True)
-    await message.answer(f"Пользователь {user_id} добавлен в чёрный список.")
 
+    ticket = await get_ticket(ticket_id)
+    if (
+        not ticket
+        or ticket["user_id"] != call.from_user.id
+        or ticket["status"] != "closed"
+    ):
+        await call.answer("Оценить это обращение нельзя.", show_alert=True)
+        return
 
-@router.message(Command("unban"))
-async def unban(message: Message):
-    if not is_owner(message.from_user.id):
-        return
-    parts = (message.text or "").split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Использование: /unban TELEGRAM_ID")
-        return
-    user_id = int(parts[1])
-    await set_banned(user_id, False)
-    await message.answer(f"Пользователь {user_id} удалён из чёрного списка.")
-
-
-@router.message(Command("bans"))
-async def bans(message: Message):
-    if not is_owner(message.from_user.id):
-        return
-    users = await get_banned_users()
-    if not users:
-        await message.answer("Чёрный список пуст.")
-        return
-    lines = ["<b>Чёрный список</b>"]
-    for item in users[:100]:
-        lines.append(
-            f"• <code>{item['user_id']}</code> — {escape(str(item['created_at']))}"
-        )
-    if len(users) > 100:
-        lines.append(f"\nПоказаны первые 100 из {len(users)}.")
-    await message.answer("\n".join(lines))
+    await save_rating(ticket_id, call.from_user.id, score)
+    await call.answer("Спасибо за оценку!")
+    if call.message:
+        try:
+            await call.message.edit_text(
+                f"Спасибо! Ваша оценка обращению №{ticket_id}: {score}/5"
+            )
+        except Exception:
+            pass
