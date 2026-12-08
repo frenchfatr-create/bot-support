@@ -1,4 +1,3 @@
-from config import OWNER_IDS, ADMIN_IDS
 from database.queries import get_admin_ticket_cards, delete_admin_cards
 
 async def remove_ticket_cards(bot, ticket_id, except_admin=None):
